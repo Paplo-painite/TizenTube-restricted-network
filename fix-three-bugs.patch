@@ -1,0 +1,43 @@
+--- a/mods/features/standaloneUserscript.js
++++ b/mods/features/standaloneUserscript.js
+@@ -47,7 +47,18 @@
+     const original = absoluteUrl(value);
+     const host = original.hostname.toLowerCase();
+ 
+-    if (isBlocked(host)) {
++    if (host === 'localhost' || host === '127.0.0.1') {
++        return original.toString();
++    }
++
++    // InnerTube is reachable through www.youtube.com on the restricted bundle.
++    const isInnerTube = host === 'youtubei.googleapis.com' ||
++        (host === 'www.googleapis.com' && original.pathname.startsWith('/youtubei/'));
++    if (isInnerTube) {
++        original.protocol = 'https:';
++        original.hostname = 'www.youtube.com';
++        log(`REWRITE ${host} -> www.youtube.com${original.pathname}`);
++    } else if (isBlocked(host)) {
+         log(`BLOCK ${original.href}`);
+         return null;
+     }
+@@ -139,7 +150,7 @@
+ }
+ 
+ function makeBlockedResponse() {
+-    return Promise.resolve(new Response('', { status: 403, statusText: 'Blocked by TizenTube restricted-network policy' }));
++    return Promise.reject(new TypeError('Blocked by TizenTube restricted-network policy'));
+ }
+ 
+ function installFetchPatch() {
+@@ -166,7 +177,10 @@
+                     return originalFetch.call(this, target, options).then(response =>
+                         response.clone().json().then(json => {
+                             const filtered = filterPlayerResponse(json);
+-                            return new Response(JSON.stringify(filtered), { status: response.status, headers: response.headers });
++                            const cleanHeaders = new Headers(response.headers);
++                            cleanHeaders.delete('content-encoding');
++                            cleanHeaders.delete('content-length');
++                            return new Response(JSON.stringify(filtered), { status: response.status, headers: cleanHeaders });
+                         }).catch(() => response));
+                 }));
+             }

@@ -1,0 +1,529 @@
+diff --git a/.github/workflows/build-release.yaml b/.github/workflows/build-release.yaml
+index 9c4fb93..67ad03f 100644
+--- a/.github/workflows/build-release.yaml
++++ b/.github/workflows/build-release.yaml
+@@ -39,6 +39,13 @@ jobs:
+           fi
+           echo "RELEASE_VERSION=$TAG" >> $GITHUB_ENV
+ 
++      - name: Build restricted-network userscript
++        working-directory: mods
++        run: |
++          npm ci
++          npm run build
++          cp ../dist/userScript.js ../standalone/userScript.js
++
+       - name: Install modules, transpile service and build service for DIAL
+         working-directory: service
+         run: |
+@@ -94,4 +101,4 @@ jobs:
+           tag_name: ${{ env.RELEASE_VERSION }}
+           target_commitish: ${{ github.sha }}
+           files: |
+-            standalone/release/*
+\ No newline at end of file
++            standalone/release/*
+diff --git a/mods/features/standaloneUserscript.js b/mods/features/standaloneUserscript.js
+index b5a2dfc..795684f 100644
+--- a/mods/features/standaloneUserscript.js
++++ b/mods/features/standaloneUserscript.js
+@@ -1,107 +1,231 @@
+-function redirectUrl(originalUrl) {
+-    if (!originalUrl) return originalUrl;
+-
+-    try {
+-        if (typeof originalUrl === 'string' && originalUrl.startsWith('//')) originalUrl = originalUrl.replace('//', 'https://')
+-        const url = new URL(originalUrl, window.location.origin);
+-        const hostname = url.hostname;
+-
+-        if (hostname === 'youtube.com' || hostname === 'www.youtube.com') {
+-            url.protocol = 'http:';
+-            url.host = 'localhost:8099';
+-            return url.toString();
+-        }
++/* Restricted-network playback support for Cobalt/Android TV.
++ * All non-YouTube API traffic is intentionally fail-closed. The local
++ * standalone service still proxies the small allow-list of media/image hosts.
++ */
++const TAG = 'TIZENTUBE_CUSTOM';
++const PLAYER_PATH = '/youtubei/v1/player';
++const VISITOR_PATH = '/youtubei/v1/visitor_id';
++const ANDROID_VR_UA =
++    'com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12; en_US; Oculus Quest 3; Build/SQ3A.220605.009.A1; Cronet/132.0.6808.3)';
++const ANDROID_VR_CLIENT = {
++    clientName: 'ANDROID_VR',
++    clientVersion: '1.65.10',
++    clientId: '28',
++    deviceMake: 'Oculus',
++    deviceModel: 'Quest 3',
++    androidSdkVersion: 32,
++    osName: 'Android',
++    osVersion: '12'
++};
++
++let visitorData = null;
++let visitorPromise = null;
++
++function log(message, extra) {
++    try { console.debug(`[${TAG}] ${message}`, extra || ''); } catch (_) {}
++}
+ 
+-        if (hostname.endsWith('googlevideo.com') || hostname.endsWith('youtube.com')
+-            || hostname.endsWith('gstatic.com') || hostname.endsWith('.google.com')
+-            || hostname.endsWith('.googleapis.com') || hostname.endsWith('googleusercontent.com')
+-            || hostname.endsWith('.ggpht.com')) {
+-            return 'http://localhost:8099/cors-bypass/' + url.toString();
+-        }
+-    } catch (e) {
+-        console.error('Failed to parse URL during interception:', e);
+-    }
++function absoluteUrl(value) {
++    if (value instanceof Request) return new URL(value.url, window.location.origin);
++    return new URL(String(value || ''), window.location.origin);
++}
+ 
+-    return originalUrl;
++function isHost(host, name) {
++    return host === name || host.endsWith(`.${name}`);
+ }
+ 
+-export default function () {
+-    const originalFetch = window.fetch;
+-    if (originalFetch) {
+-        window.fetch = function (input, init) {
+-            let targetUrl = '';
+-            let isRequestObject = false;
+-
+-            if (typeof input === 'string') {
+-                targetUrl = redirectUrl(input);
+-            } else if (input instanceof URL) {
+-                targetUrl = redirectUrl(input.toString());
+-                input = new URL(targetUrl);
+-            } else if (input instanceof Request) {
+-                isRequestObject = true;
+-                targetUrl = redirectUrl(input.url);
+-            }
++function isBlocked(host) {
++    return isHost(host, 'accounts.google.com') ||
++        isHost(host, 'play.googleapis.com') ||
++        isHost(host, 'googleapis.com') ||
++        isHost(host, 'gstatic.com') ||
++        isHost(host, 'googleusercontent.com') ||
++        isHost(host, 'ggpht.com') && !isHost(host, 'yt3.ggpht.com');
++}
+ 
+-            if (isRequestObject) {
+-                if (input.method === 'POST' && targetUrl.indexOf('localhost') !== -1) {
+-                    const modifiedOptions = {
+-                        method: input.method,
+-                        headers: new Headers(input.headers),
+-                        mode: input.mode,
+-                        credentials: input.credentials,
+-                    };
++function rewriteUrl(value) {
++    const original = absoluteUrl(value);
++    const host = original.hostname.toLowerCase();
++    if (isBlocked(host)) {
++        log(`BLOCK ${original.href}`);
++        return null;
++    }
+ 
+-                    if (input.body && !input.bodyUsed) {
+-                        const requestClone = input.clone();
+-                        return input.clone().arrayBuffer().then(function (buffer) {
+-                            modifiedOptions.body = buffer;
++    // InnerTube is reachable through www.youtube.com on the restricted bundle.
++    if (host === 'youtubei.googleapis.com' ||
++        (host === 'www.googleapis.com' && original.pathname.startsWith('/youtubei/'))) {
++        original.protocol = 'https:';
++        original.hostname = 'www.youtube.com';
++        log(`REWRITE ${host} -> www.youtube.com${original.pathname}`);
++    }
+ 
+-                            return originalFetch(targetUrl, modifiedOptions);
+-                        });
+-                    }
++    // The standalone proxy terminates these requests locally, so Cobalt does
++    // not need to open a connection to an otherwise unapproved hostname.
++    const allowed = isHost(original.hostname, 'youtube.com') ||
++        isHost(original.hostname, 'googlevideo.com') ||
++        isHost(original.hostname, 'i.ytimg.com') ||
++        isHost(original.hostname, 'yt3.ggpht.com');
++    if (!allowed) {
++        log(`BLOCK non-allowlisted host ${original.hostname}`);
++        return null;
++    }
+ 
+-                    return originalFetch(targetUrl, modifiedOptions);
+-                }
++    if (isHost(original.hostname, 'youtube.com')) {
++        original.protocol = 'http:';
++        original.host = 'localhost:8099';
++        return original.toString();
++    }
++    return `http://localhost:8099/cors-bypass/${original.toString()}`;
++}
+ 
+-                input = new Request(targetUrl, input);
+-            }
++function androidVrBody(body) {
++    if (!body || typeof body !== 'object') return body;
++    const context = body.context || {};
++    const oldClient = context.client || {};
++    const result = Object.assign({}, body, {
++        context: Object.assign({}, context, {
++            client: Object.assign({}, ANDROID_VR_CLIENT,
++                visitorData ? { visitorData } : {},
++                oldClient.visitorData && !visitorData ? { visitorData: oldClient.visitorData } : {})
++        })
++    });
++    if (!visitorData && result.context.client.visitorData) visitorData = result.context.client.visitorData;
++    return result;
++}
+ 
+-            return originalFetch.apply(this, [targetUrl, init]);
+-        };
+-    }
++function getVisitorData() {
++    if (visitorData) return Promise.resolve(visitorData);
++    if (visitorPromise) return visitorPromise;
++    visitorPromise = window.fetch(`https://www.youtube.com${VISITOR_PATH}`, {
++        method: 'POST',
++        headers: { 'content-type': 'application/json', 'user-agent': ANDROID_VR_UA },
++        body: JSON.stringify({ context: { client: ANDROID_VR_CLIENT } })
++    }).then(response => response.ok ? response.json() : null)
++        .then(data => {
++            visitorData = data && (data.visitorData || data.visitorId || data.data?.visitorData);
++            return visitorData;
++        }).catch(error => { log('visitorData unavailable; continuing as guest', error); return null; });
++    return visitorPromise;
++}
+ 
+-    const originalOpen = XMLHttpRequest.prototype.open;
+-    XMLHttpRequest.prototype.open = function (method, url, async, user, password) {
+-        const redirectedUrl = redirectUrl(url);
+-        if (redirectedUrl !== url) {
+-            async = true;
+-        }
++function formatIsUsable(format) {
++    const mime = String(format.mimeType || '').toLowerCase();
++    const codec = String(format.codecs || mime).toLowerCase();
++    const width = Number(format.width || 0);
++    const height = Number(format.height || 0);
++    const fps = Number(format.fps || 0);
++    return mime.startsWith('video/mp4') && codec.includes('avc1') &&
++        (!height || height <= 1080) && (!width || width <= 1920) && (!fps || fps <= 30) &&
++        !/vp9|av01|hdr|webm/i.test(`${mime} ${codec}`);
++}
+ 
+-        if (async === undefined) {
+-            async = true;
++function filterStreamingData(data) {
++    if (!data || typeof data !== 'object') return data;
++    const result = Object.assign({}, data);
++    for (const key of ['formats', 'adaptiveFormats']) {
++        if (Array.isArray(result[key])) {
++            const usable = result[key].filter(formatIsUsable);
++            result[key] = usable;
++            usable.slice(0, 3).forEach(f => log(`format ${f.mimeType} itag=${f.itag} ${f.width || 0}x${f.height || 0}/${f.fps || 0}fps`));
+         }
++    }
++    return result;
++}
+ 
+-        return originalOpen.apply(this, [method, redirectedUrl, async, user, password]);
+-    };
+-
+-    if (navigator.sendBeacon) {
+-        const originalSendBeacon = navigator.sendBeacon;
+-        navigator.sendBeacon = function (url, data) {
+-            console.log("Beacon data:", data);
+-            return originalSendBeacon.apply(this, [redirectUrl(url), data]);
+-        };
++function filterPlayerResponse(payload) {
++    if (!payload || typeof payload !== 'object') return payload;
++    if (payload.streamingData) {
++        payload = Object.assign({}, payload, { streamingData: filterStreamingData(payload.streamingData) });
+     }
++    return payload;
++}
++
++function bodyToJson(body) {
++    if (typeof body !== 'string') return Promise.resolve(null);
++    try { return Promise.resolve(JSON.parse(body)); } catch (_) { return Promise.resolve(null); }
++}
++
++function makeBlockedResponse() {
++    return Promise.resolve(new Response('', { status: 403, statusText: 'Blocked by TizenTube restricted-network policy' }));
++}
+ 
+-    Object.defineProperty(HTMLImageElement.prototype, 'src', {
+-        set: function(value) {
+-            const descriptor = Object.getOwnPropertyDescriptor(Element.prototype, 'setAttribute');
+-            descriptor.value.call(this, 'src', redirectUrl(value));
++function installFetchPatch() {
++    const originalFetch = window.fetch;
++    if (!originalFetch || originalFetch.__tizentubeRestricted) return;
++    const patched = function(input, init) {
++        const sourceUrl = input instanceof Request ? input.url : input;
++        const target = rewriteUrl(sourceUrl);
++        if (!target) return makeBlockedResponse();
++        const sourceRequest = input instanceof Request ? input : null;
++        const method = String((init && init.method) || (sourceRequest && sourceRequest.method) || 'GET').toUpperCase();
++        const isPlayer = new URL(target, window.location.href).pathname === PLAYER_PATH;
++        const options = Object.assign({}, init || {});
++        let headers = new Headers(sourceRequest ? sourceRequest.headers : (options.headers || {}));
++        if (isPlayer) {
++            headers.set('user-agent', ANDROID_VR_UA);
++            options.headers = headers;
++            const rawBody = options.body !== undefined ? options.body : null;
++            if (rawBody !== null || sourceRequest) {
++                const readBody = sourceRequest ? sourceRequest.clone().text() : Promise.resolve(rawBody);
++                return readBody.then(bodyToJson).then(payload => getVisitorData().then(() => {
++                    options.body = JSON.stringify(androidVrBody(payload || {}));
++                    log(`PLAYER client=${ANDROID_VR_CLIENT.clientName} visitor=${visitorData ? 'yes' : 'no'}`);
++                    return originalFetch.call(this, target, options).then(response =>
++                        response.clone().json().then(json => {
++                            const filtered = filterPlayerResponse(json);
++                            return new Response(JSON.stringify(filtered), { status: response.status, headers: response.headers });
++                        }).catch(() => response));
++                }));
++            }
+         }
+-    });
+-    Object.defineProperty(HTMLScriptElement.prototype, 'src', {
+-        set: function(value) {
+-            const descriptor = Object.getOwnPropertyDescriptor(Element.prototype, 'setAttribute');
+-            descriptor.value.call(this, 'src', redirectUrl(value));
++        if (sourceRequest) return originalFetch.call(this, new Request(target, Object.assign({}, options, { headers })));
++        return originalFetch.call(this, target, options);
++    };
++    patched.__tizentubeRestricted = true;
++    window.fetch = patched;
++}
++
++function installXhrPatch() {
++    const originalOpen = XMLHttpRequest.prototype.open;
++    const originalSend = XMLHttpRequest.prototype.send;
++    XMLHttpRequest.prototype.open = function(method, url, async, user, password) {
++        const target = rewriteUrl(url);
++        this.__tizentubeBlocked = !target;
++        this.__tizentubePlayer = target && new URL(target, window.location.href).pathname === PLAYER_PATH;
++        if (this.__tizentubePlayer) this.__tizentubeTarget = target;
++        return originalOpen.call(this, method, target || 'http://localhost:8099/__blocked__', async === undefined ? true : async, user, password);
++    };
++    const originalSetRequestHeader = XMLHttpRequest.prototype.setRequestHeader;
++    XMLHttpRequest.prototype.setRequestHeader = function(name, value) {
++        if (this.__tizentubePlayer && String(name).toLowerCase() === 'user-agent') return;
++        return originalSetRequestHeader.call(this, name, value);
++    };
++    XMLHttpRequest.prototype.send = function(body) {
++        if (!this.__tizentubePlayer || typeof body !== 'string') {
++            return originalSend.call(this, body);
+         }
+-    });
+-}
+\ No newline at end of file
++        return getVisitorData().then(() => bodyToJson(body)).then(payload => {
++            log(`XHR PLAYER client=${ANDROID_VR_CLIENT.clientName} visitor=${visitorData ? 'yes' : 'no'}`);
++            return originalSend.call(this, JSON.stringify(androidVrBody(payload || {})));
++        });
++    };
++
++    const originalSetAttribute = Element.prototype.setAttribute;
++    Element.prototype.setAttribute = function(name, value) {
++        const isMedia = typeof HTMLMediaElement !== 'undefined' && this instanceof HTMLMediaElement;
++        const isSource = typeof HTMLSourceElement !== 'undefined' && this instanceof HTMLSourceElement;
++        const isImage = typeof HTMLImageElement !== 'undefined' && this instanceof HTMLImageElement;
++        if (String(name).toLowerCase() === 'src' && (isMedia || isSource || isImage)) {
++            const rewritten = rewriteUrl(value);
++            if (!rewritten) return;
++            return originalSetAttribute.call(this, name, rewritten);
++        }
++        return originalSetAttribute.call(this, name, value);
++    };
++}
++
++export default function initRestrictedNetworkPatches() {
++    installFetchPatch();
++    if (window.XMLHttpRequest) installXhrPatch();
++    log('restricted-network mode enabled; guest ANDROID_VR playback active');
++}
+diff --git a/standalone/service/index.js b/standalone/service/index.js
+index 6f86582..1cee40b 100644
+--- a/standalone/service/index.js
++++ b/standalone/service/index.js
+@@ -11,6 +11,14 @@ const startServer = require('./utils/cobaltProxyServer.js');
+ const URL = require('url');
+ const path = require('path');
+ const injector = require('./utils/injector.js');
++const localUserScript = require('fs').readFileSync(path.join(__dirname, '../userScript.js'), 'utf8');
++
++function isAllowedHost(hostname) {
++    const host = String(hostname || '').toLowerCase();
++    return host === 'youtube.com' || host.endsWith('.youtube.com') ||
++        host === 'googlevideo.com' || host.endsWith('.googlevideo.com') ||
++        host === 'i.ytimg.com' || host === 'yt3.ggpht.com';
++}
+ 
+ app.use((req, res, next) => {
+     res.setHeader('Access-Control-Allow-Origin', '*');
+@@ -28,6 +36,10 @@ app.get('/tizentube/getState', (req, res) => {
+     });
+ });
+ 
++app.get('/tizentube/userScript.js', (req, res) => {
++    res.type('application/javascript').send(localUserScript);
++});
++
+ app.get('/tizentube/debugger', (req, res) => {
+     const args = req.originalUrl.split('?')[1] || '';
+     const interval = setInterval(() => {
+@@ -68,6 +80,10 @@ app.all('*', (req, res) => {
+ 
+     try {
+         const parsedUrl = URL.parse(targetUrl);
++        if (!isAllowedHost(parsedUrl.hostname)) {
++            console.warn(`[TIZENTUBE_CUSTOM] blocked proxy target ${parsedUrl.hostname}`);
++            return res.status(403).send('Blocked by restricted-network policy');
++        }
+         headers['host'] = parsedUrl.host;
+     } catch (e) {
+         headers['host'] = isCorsBypass ? 'www.youtube.com' : 'www.youtube.com';
+@@ -140,7 +156,7 @@ app.all('*', (req, res) => {
+                 return response.text().then((text) => {
+                     if (req.url.indexOf('/tv') === 0 && req.url.indexOf('/tv_config') === -1) {
+                         // Insert the userscript for TizenTube
+-                        text += `<script src="https://cdn.jsdelivr.net/npm/@foxreis/tizentube/dist/userScript.js?ver=${Date.now()}"></script>`;
++                        text += `<script>${localUserScript}\n//# sourceURL=tizentube-local-userScript.js</script>`;
+                     }
+ 
+                     const proxyPrefix = `http://localhost:${PORT}/cors-bypass/`;
+@@ -150,26 +166,12 @@ app.all('*', (req, res) => {
+                     text = text.replace(/https:\\\/\\\/([a-zA-Z0-9-.]+)\.googlevideo\.com/g, `http:\\\/\\\/localhost:${PORT}\\\/cors-bypass\\\/https:\\\/\\\/$1.googlevideo.com`);
+                     text = text.replace(/"\/\/([a-zA-Z0-9-.]+)\.googlevideo\.com/g, `"${proxyPrefix}https://$1.googlevideo.com`);
+ 
+-                    text = text.replace(/https:\/\/www\.gstatic\.com/g, `${proxyPrefix}https://www.gstatic.com`);
+-                    text = text.replace(/http:\/\/www\.gstatic\.com/g, `${proxyPrefix}https://www.gstatic.com`);
+-                    text = text.replace(/"\/\/www\.gstatic\.com/g, `"${proxyPrefix}https://www.gstatic.com`);
+-                    text = text.replace(/\(\/\/www\.gstatic\.com/g, `(${proxyPrefix}https://www.gstatic.com`);
+-
+                     text = text.replace(/https:\/\/yt3\.ggpht\.com/g, `${proxyPrefix}https://yt3.ggpht.com`);
+-
+-                    text = text.replace(/https:\/\/clients1\.google\.com/g, `${proxyPrefix}https://clients1.google.com`);
+-                    text = text.replace(/http:\/\/clients1\.google\.com/g, `${proxyPrefix}https://clients1.google.com`);
+-                    text = text.replace(/"\/\/clients1\.google\.com/g, `"${proxyPrefix}https://clients1.google.com`);
+-
+-                    text = text.replace('Set(["www.youtube.com","accounts.google.com"]);', 'Set(["www.youtube.com", "accounts.google.com", "localhost"]);');
+                     text = text.replace(/:document\.location\.toString\(\)/g, ':document.location.toString().replace("http://localhost:${PORT}", "https://www.youtube.com")');
+                     text = text.replace(/euri:[^,]+,/g, 'euri:document.location.toString().replace("http://localhost:${PORT}", "https://www.youtube.com"),')
+                     text = text.replace(/https:\/\/s\.youtube\.com/g, `${proxyPrefix}https://s.youtube.com`);
+                     text = text.replace(/redirector.googlevideo.com/g, `${proxyPrefix}https://redirector.googlevideo.com`);
+                     text = text.replace(/this.scheme="https"/, 'this.scheme="http"');
+-                    text = text.replace(/https\:\/\/jnn-pa.googleapis.com/g, `${proxyPrefix}https://jnn-pa.googleapis.com`);
+-                    text = text.replace(/https:\/\/yt3\.googleusercontent\.com/g, `${proxyPrefix}https://yt3.googleusercontent.com`);
+-                    text = text.replace(/"\/\/yt3\.googleusercontent\.com/g, `"${proxyPrefix}https://yt3.googleusercontent.com`);
+ 
+                     // In order to fix history not working
+                     text = text.replace(/=window\.location\.href;/, '=window.location.href.replace("http://localhost:${PORT}", "https://www.youtube.com");')
+@@ -210,4 +212,4 @@ module.exports = {
+     onStart: () => {},
+     onRequest: () => {},
+     onStop: () => {}
+-};
+\ No newline at end of file
++};
+diff --git a/standalone/service/utils/cobaltProxyServer.js b/standalone/service/utils/cobaltProxyServer.js
+index b89ca17..4f9d287 100644
+--- a/standalone/service/utils/cobaltProxyServer.js
++++ b/standalone/service/utils/cobaltProxyServer.js
+@@ -8,6 +8,7 @@ const net = require('net');
+ const tls = require('tls');
+ const forge = require('node-forge');
+ const url = require('url');
++const localUserScript = fs.readFileSync(require('path').join(__dirname, '../../userScript.js'), 'utf8');
+ 
+ const proxyPort = 8101;
+ 
+@@ -132,9 +133,9 @@ function startServer() {
+                             "default-src * data: blob: 'unsafe-inline' 'unsafe-eval'",
+                             'img-src * https://dearrow-thumb.ajay.app data: blob:',
+                             'media-src * data: blob:',
+-                            "script-src * https://cdn.jsdelivr.net https://sponsor.ajay.app data: blob: 'unsafe-inline' 'unsafe-eval'",
++                            "script-src * data: blob: 'unsafe-inline' 'unsafe-eval'",
+                             "style-src * data: blob: 'unsafe-inline'",
+-                            'connect-src * https://cdn.jsdelivr.net https://sponsor.ajay.app https://dearrow-thumb.ajay.app',
++                            'connect-src https://www.youtube.com https://*.youtube.com https://*.googlevideo.com https://i.ytimg.com https://yt3.ggpht.com http://localhost:* data: blob:',
+                             'font-src * data:'
+                         ].join('; ');
+ 
+@@ -155,7 +156,7 @@ function startServer() {
+                                 ''
+                             );
+ 
+-                            body = body.replace('</body>', `<script src="https://cdn.jsdelivr.net/npm/@foxreis/tizentube/dist/userScript.js?ver=${Date.now()}"></script></body>`);
++                            body = body.replace('</body>', `<script>${localUserScript}\n//# sourceURL=tizentube-local-userScript.js</script></body>`);
+ 
+                             headers['content-length'] = Buffer.byteLength(body, 'utf8');
+                             headers['connection'] = 'close';
+@@ -194,6 +195,14 @@ function startServer() {
+ 
+     const proxyServer = http.createServer((request, response) => {
+         const targetUrl = url.parse(request.url);
++        const host = String(targetUrl.hostname || '').toLowerCase();
++        const allowed = host === 'youtube.com' || host.endsWith('.youtube.com') ||
++            host === 'googlevideo.com' || host.endsWith('.googlevideo.com') ||
++            host === 'i.ytimg.com' || host === 'yt3.ggpht.com';
++        if (!allowed) {
++            console.warn(`[TIZENTUBE_CUSTOM] blocked HTTP proxy target ${host}`);
++            return response.writeHead(403).end();
++        }
+ 
+         const targetRequest = http.request({
+             hostname: targetUrl.hostname,
+@@ -219,6 +228,14 @@ function startServer() {
+         const hostname = reqUrl[0];
+         const port = reqUrl[1] || 443;
+ 
++        const allowed = hostname === 'youtube.com' || hostname.endsWith('.youtube.com') ||
++            hostname === 'googlevideo.com' || hostname.endsWith('.googlevideo.com') ||
++            hostname === 'i.ytimg.com' || hostname === 'yt3.ggpht.com';
++        if (!allowed) {
++            console.warn(`[TIZENTUBE_CUSTOM] blocked CONNECT target ${hostname}`);
++            return clientSocket.destroy();
++        }
++
+         if (hostname !== 'youtube.com' && !hostname.endsWith('.youtube.com')) {
+             return tunnel(
+                 hostname,
+@@ -239,4 +256,4 @@ function startServer() {
+     proxyServer.listen(proxyPort, '0.0.0.0');
+ }
+ 
+-module.exports = startServer;
+\ No newline at end of file
++module.exports = startServer;
+diff --git a/standalone/service/utils/injector.js b/standalone/service/utils/injector.js
+index f1d2c87..a021986 100644
+--- a/standalone/service/utils/injector.js
++++ b/standalone/service/utils/injector.js
+@@ -16,10 +16,10 @@ function connectToDebugger(host, port, args) {
+             client.Page.enable();
+ 
+             client.on('Runtime.executionContextCreated', m => {
+-                fetch('https://cdn.jsdelivr.net/npm/@foxreis/tizentube/dist/userScript.js').then(res => res.text()).then(modFile => {
++                fetch('http://localhost:8100/tizentube/userScript.js').then(res => res.text()).then(modFile => {
+                     client.Runtime.evaluate({ expression: modFile, contextId: m.context.id });
+                 }).catch(e => {
+-                    client.Runtime.evaluate({ expression: 'alert("Failed to request to JSDelivr CDN.")', contextId: m.context.id });
++                    client.Runtime.evaluate({ expression: 'alert("Failed to request local TizenTube userscript.")', contextId: m.context.id });
+                 });
+             });
+ 
+@@ -67,4 +67,4 @@ function startDebugger(args) {
+ module.exports = {
+     startDebugger,
+     canConnectToDaemon
+-};
+\ No newline at end of file
++};
