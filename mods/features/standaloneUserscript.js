@@ -46,6 +46,8 @@ function isBlocked(host) {
 function rewriteUrl(value) {
     const original = absoluteUrl(value);
     const host = original.hostname.toLowerCase();
+    const useLocalProxy = window.location.hostname === 'localhost' ||
+        window.location.hostname === '127.0.0.1';
 
     if (host === 'localhost' || host === '127.0.0.1') {
         return original.toString();
@@ -75,10 +77,12 @@ function rewriteUrl(value) {
     }
 
     if (isHost(original.hostname, 'youtube.com')) {
+        if (!useLocalProxy) return original.toString();
         original.protocol = 'http:';
         original.host = 'localhost:8099';
         return original.toString();
     }
+    if (!useLocalProxy) return original.toString();
     return `http://localhost:8099/cors-bypass/${original.toString()}`;
 }
 

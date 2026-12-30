@@ -1,5 +1,8 @@
 import initPatches from "./features/standaloneUserscript.js";
-if (window.location.hostname === 'localhost') {
+if (window.location.hostname === 'localhost' ||
+    window.location.hostname === '127.0.0.1' ||
+    window.location.hostname === 'www.youtube.com' ||
+    window.location.hostname === 'youtube.com') {
     initPatches();
 }
 import "./features/userAgentSpoofing.js";

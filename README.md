@@ -28,7 +28,9 @@ Follow the guide in the [Installation Guide](./docs/README.md).
 
 The repository includes a GitHub Actions workflow at [`.github/workflows/build-android-apk.yml`](./.github/workflows/build-android-apk.yml). Run it from the **Actions** tab with **Build Android APK** and download the `TizenTubeCobalt-android-arm64` artifact when the job completes.
 
-The workflow builds the upstream Cobalt Android target `//cobalt/android:cobalt_apk` for `arm64-v8a`. The restricted-network userscript and proxy patches in this repository are source deliverables; they are not yet compiled into the native Cobalt APK by this workflow.
+The workflow builds the upstream Cobalt Android target `//cobalt/android:cobalt_apk` for `arm64-v8a`. Before configuration, it builds `mods/userScript.js` and copies the bundle into Cobalt's `cobalt/shell/embedded_resources/cobalt_java_script_polyfill` directory. Cobalt's existing document-start injection mechanism then embeds and runs it in the APK.
+
+The Android path uses direct allowlisted URLs. The standalone proxy files remain available for the Tizen standalone deployment.
 
 ## ✨ Features
 - 📺 **Picture-in-Picture Mode**
