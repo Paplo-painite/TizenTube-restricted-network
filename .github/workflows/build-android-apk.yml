@@ -1,0 +1,75 @@
+name: Build Android APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/build-android-apk.yml'
+      - 'mods/**'
+      - 'standalone/**'
+      - 'restricted-network-android-vr.patch'
+      - 'fix-three-bugs.patch'
+
+permissions:
+  contents: read
+
+env:
+  DEPOT_TOOLS_UPDATE: '0'
+
+jobs:
+  build-cobalt-apk:
+    name: Build Cobalt Android arm64 APK
+    runs-on: ubuntu-22.04
+    timeout-minutes: 180
+
+    steps:
+      - name: Check out this project
+        uses: actions/checkout@v4
+
+      - name: Install host dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y git python3 python3-distutils ninja-build clang lld pkg-config unzip
+
+      - name: Install depot_tools
+        run: |
+          git clone --depth 1 https://chromium.googlesource.com/chromium/tools/depot_tools.git "$RUNNER_TEMP/depot_tools"
+          echo "$RUNNER_TEMP/depot_tools" >> "$GITHUB_PATH"
+
+      - name: Check out Cobalt source
+        run: |
+          git clone --depth 1 https://github.com/reisxd/TizenTubeCobalt.git "$RUNNER_TEMP/cobalt/src"
+          cd "$RUNNER_TEMP/cobalt"
+          gclient config --name=src --unmanaged https://github.com/reisxd/TizenTubeCobalt.git
+          gclient sync --no-history --shallow
+
+      - name: Configure Cobalt Android arm64
+        working-directory: ${{ runner.temp }}/cobalt/src
+        run: |
+          gn gen out/android-arm64 --args='
+            target_os="android"
+            target_cpu="arm64"
+            is_debug=false
+            is_component_build=false
+            use_goma=false
+            cobalt_is_release_build=false
+          '
+
+      - name: Build Cobalt APK
+        working-directory: ${{ runner.temp }}/cobalt/src
+        run: autoninja -C out/android-arm64 cobalt_apk
+
+      - name: Collect APK
+        run: |
+          mkdir -p artifacts
+          find "$RUNNER_TEMP/cobalt/src/out/android-arm64" -type f -name '*.apk' -print -exec cp {} artifacts/ \;
+          test -n "$(find artifacts -type f -name '*.apk' -print -quit)"
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: TizenTubeCobalt-android-arm64
+          path: artifacts/*.apk
+          if-no-files-found: error
+          retention-days: 14

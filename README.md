@@ -24,6 +24,12 @@
 
 Follow the guide in the [Installation Guide](./docs/README.md).
 
+## Android APK build
+
+The repository includes a GitHub Actions workflow at [`.github/workflows/build-android-apk.yml`](./.github/workflows/build-android-apk.yml). Run it from the **Actions** tab with **Build Android APK** and download the `TizenTubeCobalt-android-arm64` artifact when the job completes.
+
+The workflow builds the upstream Cobalt Android target `//cobalt/android:cobalt_apk` for `arm64-v8a`. The restricted-network userscript and proxy patches in this repository are source deliverables; they are not yet compiled into the native Cobalt APK by this workflow.
+
 ## ✨ Features
 - 📺 **Picture-in-Picture Mode**
 - 🛑 **Ad Blocker**: Enjoy your favourite streaming website without interruptions from ads.
